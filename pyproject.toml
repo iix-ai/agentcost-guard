@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agentcost-guard"
+version = "1.0.0"
+description = "Zero-dependency circuit breaker, hard USD budget firewall, Persistent Mode kill-switch, and secret leak blocker for GPT-6.3 Astra, Claude, Gemini, and DeepSeek AI agents."
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.9"
+authors = [{name = "iix-ai", email = "sdk@ii-x.com"}]
+keywords = ["gpt-6.3-astra", "ai-agent", "llm-proxy", "finops", "circuit-breaker", "mcp", "cost-guard"]
+dependencies = []
+
+[project.urls]
+Homepage = "https://guard.ii-x.com"
+Repository = "https://github.com/iix-ai/agentcost-guard"
+
+[project.scripts]
+agentcost-guard = "agentcost_guard.cli:main"
+agentcost-guard-mcp = "agentcost_guard.mcp_server:main"
+
+[tool.setuptools.packages.find]
+include = ["agentcost_guard*"]
