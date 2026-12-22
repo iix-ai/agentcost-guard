@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agentcost-guard"
-version = "1.0.0"
+version = "1.1.0"
 description = "Zero-dependency circuit breaker, hard USD budget firewall, Persistent Mode kill-switch, and secret leak blocker for GPT-6.3 Astra, Claude, Gemini, and DeepSeek AI agents."
 readme = "README.md"
 license = {text = "MIT"}

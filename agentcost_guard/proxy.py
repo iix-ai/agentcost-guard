@@ -107,7 +107,7 @@ def create_proxy_server(
                 return
 
             try:
-                checked_payload, meta = engine.inspect_request(payload)
+                checked_payload, meta = engine.inspect_request(payload, reserve=True)
             except GuardTripError as trip:
                 self._send_json(
                     trip.http_status,
@@ -116,79 +116,87 @@ def create_proxy_server(
                 )
                 return
 
-            model = str(checked_payload.get("model") or meta.get("model") or "unknown")
-            out_bytes = json.dumps(checked_payload).encode("utf-8")
-            target_url = f"{upstream_root}{self.path}"
-
-            fwd_headers: Dict[str, str] = {
-                "Content-Type": "application/json",
-                "User-Agent": "AgentCost-Guard/1.0",
-            }
-            for h in ("Authorization", "x-api-key", "anthropic-version", "anthropic-beta", "OpenAI-Organization", "OpenAI-Project"):
-                val = self.headers.get(h)
-                if val:
-                    fwd_headers[h] = val
-
-            req = urllib.request.Request(target_url, data=out_bytes, headers=fwd_headers, method="POST")
-            up_host = (urllib.parse.urlparse(target_url).hostname or "").lower()
-            opener = (
-                urllib.request.build_opener(urllib.request.ProxyHandler({}))
-                if up_host in ("127.0.0.1", "localhost", "::1")
-                else urllib.request.build_opener()
-            )
+            res_id = meta.get("reservation_id")
+            settled = False
             try:
-                with opener.open(req, timeout=upstream_timeout) as up_resp:
-                    status_code = up_resp.status
-                    ctype = up_resp.headers.get("Content-Type", "application/json")
-                    resp_body = up_resp.read()
-            except urllib.error.HTTPError as exc:
-                err_bytes = exc.read()
-                self.send_response(exc.code)
-                self.send_header("Content-Type", exc.headers.get("Content-Type", "application/json"))
-                self.send_header("Content-Length", str(len(err_bytes)))
-                self.end_headers()
-                self.wfile.write(err_bytes)
-                return
-            except Exception as exc:
-                self._send_json(502, {"error": {"message": f"Upstream connection error: {exc}", "code": "upstream_error"}})
-                return
+                model = str(checked_payload.get("model") or meta.get("model") or "unknown")
+                out_bytes = json.dumps(checked_payload).encode("utf-8")
+                target_url = f"{upstream_root}{self.path}"
 
-            # Parse token usage from standard JSON or SSE stream chunks
-            inp_tok = out_tok = cached_tok = 0
-            if "text/event-stream" in ctype.lower():
-                for line in resp_body.decode("utf-8", "replace").splitlines():
-                    if line.startswith("data:"):
-                        chunk_s = line[5:].strip()
-                        if not chunk_s or chunk_s == "[DONE]":
-                            continue
-                        try:
-                            cj = json.loads(chunk_s)
-                            i, o, c = extract_usage_from_response(cj)
-                            if i or o:
-                                inp_tok, out_tok, cached_tok = i, o, c
-                        except Exception:
-                            pass
-            else:
+                fwd_headers: Dict[str, str] = {
+                    "Content-Type": "application/json",
+                    "User-Agent": "AgentCost-Guard/1.1",
+                }
+                for h in ("Authorization", "x-api-key", "anthropic-version", "anthropic-beta", "OpenAI-Organization", "OpenAI-Project"):
+                    val = self.headers.get(h)
+                    if val:
+                        fwd_headers[h] = val
+
+                req = urllib.request.Request(target_url, data=out_bytes, headers=fwd_headers, method="POST")
+                up_host = (urllib.parse.urlparse(target_url).hostname or "").lower()
+                opener = (
+                    urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                    if up_host in ("127.0.0.1", "localhost", "::1")
+                    else urllib.request.build_opener()
+                )
                 try:
-                    rj = json.loads(resp_body.decode("utf-8", "replace"))
-                    if isinstance(rj, dict):
-                        inp_tok, out_tok, cached_tok = extract_usage_from_response(rj)
-                except Exception:
-                    pass
+                    with opener.open(req, timeout=upstream_timeout) as up_resp:
+                        status_code = up_resp.status
+                        ctype = up_resp.headers.get("Content-Type", "application/json")
+                        resp_body = up_resp.read()
+                except urllib.error.HTTPError as exc:
+                    err_bytes = exc.read()
+                    self.send_response(exc.code)
+                    self.send_header("Content-Type", exc.headers.get("Content-Type", "application/json"))
+                    self.send_header("Content-Length", str(len(err_bytes)))
+                    self.end_headers()
+                    self.wfile.write(err_bytes)
+                    return
+                except Exception as exc:
+                    self._send_json(502, {"error": {"message": f"Upstream connection error: {exc}", "code": "upstream_error"}})
+                    return
 
-            if inp_tok == 0 and out_tok == 0:
-                inp_tok = int(meta.get("estimated_input_tokens") or 0)
-                out_tok = estimate_tokens(resp_body.decode("utf-8", "ignore")[:20000])
+                # Parse token usage from standard JSON or SSE stream chunks
+                inp_tok = out_tok = cached_tok = 0
+                if "text/event-stream" in ctype.lower():
+                    for line in resp_body.decode("utf-8", "replace").splitlines():
+                        if line.startswith("data:"):
+                            chunk_s = line[5:].strip()
+                            if not chunk_s or chunk_s == "[DONE]":
+                                continue
+                            try:
+                                cj = json.loads(chunk_s)
+                                i, o, c = extract_usage_from_response(cj)
+                                if i or o:
+                                    inp_tok, out_tok, cached_tok = i, o, c
+                            except Exception:
+                                pass
+                else:
+                    try:
+                        rj = json.loads(resp_body.decode("utf-8", "replace"))
+                        if isinstance(rj, dict):
+                            inp_tok, out_tok, cached_tok = extract_usage_from_response(rj)
+                    except Exception:
+                        pass
 
-            call_cost = engine.record_usage(model, inp_tok, out_tok, cached_tok)
-            self.send_response(status_code)
-            self.send_header("Content-Type", ctype)
-            self.send_header("Content-Length", str(len(resp_body)))
-            self.send_header("X-AgentCost-Call-USD", f"{call_cost:.6f}")
-            self.send_header("X-AgentCost-Spent-USD", f"{engine.spent_usd:.6f}")
-            if meta.get("redacted_secrets"):
-                self.send_header("X-AgentCost-Secrets-Redacted", str(meta["redacted_secrets"]))
-            self.end_headers()
-            self.wfile.write(resp_body)
+                if inp_tok == 0 and out_tok == 0:
+                    inp_tok = int(meta.get("estimated_input_tokens") or 0)
+                    out_tok = estimate_tokens(resp_body.decode("utf-8", "ignore")[:20000])
+
+                call_cost = engine.record_usage(model, inp_tok, out_tok, cached_tok, reservation_id=res_id)
+                settled = True
+                self.send_response(status_code)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(resp_body)))
+                self.send_header("X-AgentCost-Call-USD", f"{call_cost:.6f}")
+                self.send_header("X-AgentCost-Spent-USD", f"{engine.spent_usd:.6f}")
+                self.send_header("X-AgentCost-Reserved-USD", f"{engine.reserved_usd:.6f}")
+                if meta.get("redacted_secrets"):
+                    self.send_header("X-AgentCost-Secrets-Redacted", str(meta["redacted_secrets"]))
+                self.end_headers()
+                self.wfile.write(resp_body)
+            finally:
+                if not settled and res_id:
+                    engine.release_reservation(res_id)
 
     return ThreadingHTTPServer((host, port), GuardProxyHandler)

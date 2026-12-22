@@ -19,7 +19,7 @@ OpenAI's **GPT-6.3 Astra** (`$8.00 / 1M` input, `$0.40 / 1M` cached, `$40.00 / 1
 
 | Guardrail | What It Stops | Enforcement Action |
 |---|---|---|
-| **Hard USD Budget Cap** (`--max-usd`) | Overnight bill shock across `/v1/responses`, `/v1/chat/completions`, `/v1/messages` (JSON + SSE streaming) | Halts with OpenAI-compatible `HTTP 402` (`agentcost_budget_exceeded`) |
+| **Hard USD Budget Cap + In-Flight Reservations (v1.1)** (`--max-usd`) | Overnight bill shock and concurrent SSE streaming races near the remaining budget across `/v1/responses`, `/v1/chat/completions`, `/v1/messages` | Reserves in-flight budget atomically under lock; halts with OpenAI-compatible `HTTP 402` (`agentcost_budget_exceeded` / `agentcost_inflight_budget_exhausted`) |
 | **Persistent Mode TTL** (`--max-minutes`) | 24-hour autonomous tasks drifting beyond your intended window | Wall-clock kill switch (`HTTP 429`) |
 | **Runaway Loop Detector** (`--max-loops`) | Agents retrying the same failing test/tool call in a tight error loop | SHA-256 60s sliding-window halt (`HTTP 429`) |
 | **Single-Call Spike & Model Cap** | Accidental 500k-token context dumps or unapproved flagship models | Pre-flight block (`HTTP 402` / `403`) |

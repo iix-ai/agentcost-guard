@@ -13,6 +13,7 @@ import threading
 import time
 import urllib.parse
 import urllib.request
+import uuid
 from collections import deque
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
@@ -83,6 +84,8 @@ class GuardPolicy:
     secret_mode: str = "block"  # "block" | "redact" | "off"
     blocked_models: List[str] = field(default_factory=list)
     webhook_url: str = ""
+    reserve_inflight: bool = True
+    inflight_output_tokens: int = 1024
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -116,6 +119,8 @@ class BudgetGuardEngine:
         self.started_mono: float = self._clock()
         self.started_at_utc: str = datetime.now(timezone.utc).isoformat()
         self.spent_usd: float = 0.0
+        self.reserved_usd: float = 0.0
+        self._inflight: Dict[str, float] = {}
         self.total_requests: int = 0
         self.blocked_requests: int = 0
         self.redacted_requests: int = 0
@@ -261,8 +266,15 @@ class BudgetGuardEngine:
             return out_d, count
         return obj, 0
 
-    def inspect_request(self, payload: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
-        """Run all 5 deterministic pre-flight circuit breakers before forwarding to the LLM API."""
+    def inspect_request(
+        self, payload: Dict[str, Any], *, reserve: bool = False
+    ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+        """Run all 5 deterministic pre-flight circuit breakers before forwarding to the LLM API.
+
+        When reserve=True (used by the HTTP proxy), atomically reserves worst-case in-flight USD
+        under self._lock so simultaneous streaming requests near the remaining budget cannot
+        race past max_usd before final usage arrives.
+        """
         model = str(payload.get("model") or "unknown").strip()
         prompt_text = self._extract_prompt_text(payload)
         now = self._clock()
@@ -291,23 +303,32 @@ class BudgetGuardEngine:
                 self._record_event(model, "BLOCKED", "agentcost_model_blocked")
                 raise GuardTripError("agentcost_model_blocked", msg, http_status=403, details=details)
 
-            # 3. Hard USD Budget Cap check
+            # 3. Hard USD Budget Cap + Concurrent In-Flight Streaming Reservation check
             est_in = estimate_tokens(prompt_text)
-            est_out = int(payload.get("max_tokens") or payload.get("max_completion_tokens") or payload.get("max_output_tokens") or 1024)
-            est_out = min(est_out, 16384)
+            explicit_out = payload.get("max_tokens") or payload.get("max_completion_tokens") or payload.get("max_output_tokens")
+            est_out = int(explicit_out or self.policy.inflight_output_tokens or 1024)
+            est_out = min(max(est_out, 64), 16384)
             est_call_usd = calculate_cost_usd(model, est_in, est_out, cached_input_tokens=0)
+            effective_spent = self.spent_usd + self.reserved_usd
 
-            if self.policy.max_usd > 0 and self.spent_usd >= self.policy.max_usd:
+            if self.policy.max_usd > 0 and effective_spent >= self.policy.max_usd:
                 self.blocked_requests += 1
+                code = "agentcost_inflight_budget_exhausted" if self.spent_usd < self.policy.max_usd else "agentcost_budget_exceeded"
                 msg = (
-                    f"Hard USD budget cap reached (${self.spent_usd:.4f} / ${self.policy.max_usd:.2f}). "
-                    "Outbound agent request halted before incurring further spend."
+                    f"Hard USD budget cap reached (spent=${self.spent_usd:.4f}, reserved=${self.reserved_usd:.4f}, "
+                    f"cap=${self.policy.max_usd:.2f}). Outbound agent request halted before incurring further spend."
                 )
-                self.tripped_reason = "agentcost_budget_exceeded"
-                details = {"spent_usd": round(self.spent_usd, 6), "max_usd": self.policy.max_usd}
-                self._record_event(model, "BLOCKED", self.tripped_reason)
-                self._fire_webhook_async(self.tripped_reason, msg, details)
-                raise GuardTripError(self.tripped_reason, msg, http_status=402, details=details)
+                if self.spent_usd >= self.policy.max_usd:
+                    self.tripped_reason = "agentcost_budget_exceeded"
+                details = {
+                    "spent_usd": round(self.spent_usd, 6),
+                    "reserved_usd": round(self.reserved_usd, 6),
+                    "inflight_requests": len(self._inflight),
+                    "max_usd": self.policy.max_usd,
+                }
+                self._record_event(model, "BLOCKED", code)
+                self._fire_webhook_async(code, msg, details)
+                raise GuardTripError(code, msg, http_status=402, details=details)
 
             if self.policy.max_single_call_usd > 0 and est_call_usd > self.policy.max_single_call_usd:
                 self.blocked_requests += 1
@@ -323,6 +344,31 @@ class BudgetGuardEngine:
                 self._record_event(model, "BLOCKED", "agentcost_single_call_cap_exceeded")
                 self._fire_webhook_async("agentcost_single_call_cap_exceeded", msg, details)
                 raise GuardTripError("agentcost_single_call_cap_exceeded", msg, http_status=402, details=details)
+
+            reserve_usd = 0.0
+            if reserve and self.policy.reserve_inflight and self.policy.max_usd > 0:
+                reserve_out = min(est_out, 4096) if explicit_out is None else est_out
+                reserve_usd = calculate_cost_usd(model, est_in, reserve_out, cached_input_tokens=0)
+                if self.policy.max_single_call_usd > 0:
+                    reserve_usd = min(reserve_usd, self.policy.max_single_call_usd)
+                if effective_spent + reserve_usd > self.policy.max_usd and (len(self._inflight) > 0 or self.spent_usd > 0):
+                    self.blocked_requests += 1
+                    msg = (
+                        f"Insufficient unreserved budget for concurrent request "
+                        f"(spent=${self.spent_usd:.4f} + reserved=${self.reserved_usd:.4f} + "
+                        f"est_call=${reserve_usd:.4f} > cap=${self.policy.max_usd:.2f})."
+                    )
+                    details = {
+                        "spent_usd": round(self.spent_usd, 6),
+                        "reserved_usd": round(self.reserved_usd, 6),
+                        "requested_reserve_usd": round(reserve_usd, 6),
+                        "remaining_unreserved_usd": round(max(0.0, self.policy.max_usd - effective_spent), 6),
+                        "inflight_requests": len(self._inflight),
+                        "max_usd": self.policy.max_usd,
+                    }
+                    self._record_event(model, "BLOCKED", "agentcost_inflight_budget_exhausted")
+                    self._fire_webhook_async("agentcost_inflight_budget_exhausted", msg, details)
+                    raise GuardTripError("agentcost_inflight_budget_exhausted", msg, http_status=402, details=details)
 
             # 4. Rate Limit (RPM) + Runaway Identical Loop Detector
             while self._recent_timestamps and (now - self._recent_timestamps[0]) > 60.0:
@@ -370,6 +416,12 @@ class BudgetGuardEngine:
                         final_payload, redacted_count = self._redact_payload_obj(payload)
                         self.redacted_requests += 1
 
+            res_id: Optional[str] = None
+            if reserve and self.policy.reserve_inflight and reserve_usd > 0:
+                res_id = uuid.uuid4().hex[:16]
+                self._inflight[res_id] = reserve_usd
+                self.reserved_usd = round(sum(self._inflight.values()), 8)
+
             self._recent_timestamps.append(now)
             self._recent_hashes.append((now, sig))
             self.total_requests += 1
@@ -378,7 +430,18 @@ class BudgetGuardEngine:
             "model": model,
             "estimated_input_tokens": est_in,
             "redacted_secrets": redacted_count,
+            "reservation_id": res_id,
+            "reserved_usd": round(reserve_usd, 6),
         }
+
+    def release_reservation(self, reservation_id: Optional[str]) -> float:
+        """Release an in-flight budget reservation (e.g., on upstream failure or disconnect)."""
+        if not reservation_id:
+            return 0.0
+        with self._lock:
+            released = self._inflight.pop(reservation_id, 0.0)
+            self.reserved_usd = round(sum(self._inflight.values()), 8)
+            return released
 
     def record_usage(
         self,
@@ -386,10 +449,14 @@ class BudgetGuardEngine:
         input_tokens: int,
         output_tokens: int,
         cached_input_tokens: int = 0,
+        reservation_id: Optional[str] = None,
     ) -> float:
-        """Record actual billed token usage from upstream LLM response."""
+        """Atomically settle any in-flight reservation and record actual billed token usage."""
         cost = calculate_cost_usd(model, input_tokens, output_tokens, cached_input_tokens)
         with self._lock:
+            if reservation_id:
+                self._inflight.pop(reservation_id, None)
+                self.reserved_usd = round(sum(self._inflight.values()), 8)
             self.spent_usd += cost
             self.total_input_tokens += max(0, int(input_tokens))
             self.total_output_tokens += max(0, int(output_tokens))
@@ -416,6 +483,8 @@ class BudgetGuardEngine:
             self.started_mono = self._clock()
             self.started_at_utc = datetime.now(timezone.utc).isoformat()
             self.spent_usd = 0.0
+            self.reserved_usd = 0.0
+            self._inflight.clear()
             self.tripped_reason = None
             self._recent_timestamps.clear()
             self._recent_hashes.clear()
@@ -423,13 +492,17 @@ class BudgetGuardEngine:
     def status(self) -> Dict[str, Any]:
         with self._lock:
             elapsed_min = round((self._clock() - self.started_mono) / 60.0, 2)
-            rem = max(0.0, self.policy.max_usd - self.spent_usd) if self.policy.max_usd > 0 else None
+            effective = self.spent_usd + self.reserved_usd
+            rem = max(0.0, self.policy.max_usd - effective) if self.policy.max_usd > 0 else None
             pct = round(100.0 * self.spent_usd / self.policy.max_usd, 2) if self.policy.max_usd > 0 else 0.0
             return {
                 "policy": self.policy.to_dict(),
                 "started_at_utc": self.started_at_utc,
                 "elapsed_minutes": elapsed_min,
                 "spent_usd": round(self.spent_usd, 6),
+                "reserved_usd": round(self.reserved_usd, 6),
+                "effective_spent_usd": round(effective, 6),
+                "inflight_requests": len(self._inflight),
                 "remaining_usd": round(rem, 6) if rem is not None else None,
                 "budget_used_pct": pct,
                 "tripped": self.tripped_reason is not None,
