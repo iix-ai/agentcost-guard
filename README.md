@@ -4,6 +4,10 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Dependencies: 0](https://img.shields.io/badge/runtime%20deps-0-10b981.svg)](#quick-start)
 
+<a href="https://glama.ai/mcp/servers/iix-ai/agentcost-guard">
+  <img width="380" height="200" src="https://glama.ai/mcp/servers/iix-ai/agentcost-guard/badge" alt="AgentCost Guard MCP server" />
+</a>
+
 **Zero-dependency open-source circuit breaker & USD budget firewall for GPT-6.3 Astra Persistent Mode, Codex, Claude Code, Gemini, and DeepSeek AI agents.**
 
 OpenAI's **GPT-6.3 Astra** (`$8.00 / 1M` input, `$0.40 / 1M` cached, `$40.00 / 1M` output) and 24-hour **Persistent Mode** make autonomous engineering real — and make a single stuck retry loop capable of burning **$1,500–$5,000 overnight** before you wake up.
