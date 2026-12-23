@@ -15,6 +15,8 @@ OpenAI's **GPT-6.3 Astra** (`$8.00 / 1M` input, `$0.40 / 1M` cached, `$40.00 / 1
 **AgentCost Guard** sits between your agent and the LLM API with **zero external runtime dependencies** (pure Python 3.9+ stdlib) and halts runaway spend deterministically before the next token leaves your machine.
 
 - **Live Burn Simulator & Hosted Cloud Gateway**: [https://guard.ii-x.com](https://guard.ii-x.com)
+- **VS Code Marketplace (Official)**: [IIXLab.agentcost-guard](https://marketplace.visualstudio.com/items?itemName=IIXLab.agentcost-guard)
+- **Open VSX (Cursor / Windsurf / VSCodium)**: [iix-ai.agentcost-guard](https://open-vsx.org/extension/iix-ai/agentcost-guard)
 - **Interactive API Docs**: [https://guard.ii-x.com/docs](https://guard.ii-x.com/docs)
 
 ---
