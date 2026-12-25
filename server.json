@@ -1,0 +1,18 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.iix-ai/agentcost-guard",
+  "title": "AgentCost Guard \u2014 AI Budget Firewall & Secret Scanner",
+  "description": "Simulate overnight AI agent token burn, scan prompts for secret leaks, and get pricing.",
+  "repository": {
+    "url": "https://github.com/iix-ai/agentcost-guard",
+    "source": "github"
+  },
+  "version": "1.1.1",
+  "websiteUrl": "https://guard.ii-x.com",
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://guard.ii-x.com/mcp"
+    }
+  ]
+}
