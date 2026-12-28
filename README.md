@@ -48,11 +48,29 @@ agentcost-guard \
   --port 4100
 ```
 
-Point any OpenAI SDK, Codex, LangGraph, CrewAI, or Responses API client at the proxy:
+Point **Claude Code** (Anthropic `/v1/messages`) at the local firewall with a hard USD cap and secret-leak blocker:
+
+```bash
+agentcost-guard \
+  --upstream https://api.anthropic.com \
+  --max-usd 10.00 \
+  --max-minutes 120 \
+  --max-loops 5 \
+  --block-secrets \
+  --db ./claude_code_ledger.db \
+  --port 4100
+
+export ANTHROPIC_BASE_URL=http://127.0.0.1:4100
+claude
+```
+
+Or point any OpenAI SDK, Codex, LangGraph, CrewAI, or Responses API client at the proxy:
 
 ```bash
 export OPENAI_BASE_URL=http://127.0.0.1:4100/v1
 ```
+
+See [`docs/CLAUDE_CODE.md`](docs/CLAUDE_CODE.md) for dedicated Claude Code proxy, MCP (`claude mcp add`), and `.claude/settings.json` configurations.
 
 Inspect live spend or export FinOps audit CSV at any time:
 
